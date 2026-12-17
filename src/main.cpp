@@ -1,4 +1,6 @@
 ﻿#include "windows.h"
+#include <string>
+
 #include "resource.h"
 
 static constexpr const wchar_t* kWndClassName = L"MousetrapHiddenWnd";
@@ -8,6 +10,143 @@ static constexpr UINT WM_TRAYICON = WM_APP + 1;
 
 static NOTIFYICONDATAW g_nid{};
 static bool g_trayAdded = false;
+
+static constexpr const wchar_t* kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+static constexpr const wchar_t* kStartupApprovedKeyPath =
+    L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+static constexpr const wchar_t* kRunValueName = L"Mousetrap";
+
+static std::wstring GetExecutablePath()
+{
+    wchar_t buf[MAX_PATH]{};
+    const DWORD len = GetModuleFileName(nullptr, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH)
+        return {};
+    return std::wstring(buf, len);
+}
+
+static bool IsAutoStartDisabledByTaskManager()
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kStartupApprovedKeyPath,
+        0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS
+    )
+        return false;
+    
+    BYTE data[12]{};
+    DWORD size = sizeof(data);
+    DWORD type = 0;
+
+    const LSTATUS st = RegQueryValueExW(hKey, kRunValueName,
+        nullptr, &type, data, &size);
+    RegCloseKey(hKey);
+
+    if (st != ERROR_SUCCESS || type != REG_BINARY || size < 1)
+        return false;
+
+    return data[0] == 0x03 || data[0] == 0x07;
+}
+
+static bool IsAutoStartEnable()
+{
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0,
+        KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        return false;
+
+    const LSTATUS st = RegQueryValueEx(hKey, kRunValueName,
+        nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(hKey);
+
+    if (st != ERROR_SUCCESS)
+        return false;
+
+    return !IsAutoStartDisabledByTaskManager();
+}
+
+static bool SetAutoStart(bool enable)
+{
+    if (enable)
+    {
+        const std::wstring exePath = GetExecutablePath();
+        if (exePath.empty())
+            return false;
+        
+        const LSTATUS st = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            kRunKeyPath,
+            kRunValueName,
+            REG_SZ,
+            exePath.c_str(),
+            static_cast<DWORD>((exePath.size() + 1) * sizeof(wchar_t))
+        );
+
+        if (st != ERROR_SUCCESS)
+            return false;
+
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kStartupApprovedKeyPath, kRunValueName);
+
+        return true;
+    }
+    else
+    {
+        const LSTATUS st = RegDeleteKeyValueW(
+            HKEY_CURRENT_USER, kRunKeyPath, kRunValueName);
+
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kStartupApprovedKeyPath, kRunValueName);
+
+        return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
+    }
+}
+
+static void ToggleAutoStart()
+{
+    const bool current = IsAutoStartEnable();
+    if (!SetAutoStart(!current))
+    {
+        MessageBoxW(
+            nullptr,
+            L"It wasn't possible to change the autostart settings.",
+            L"Mousetrap",
+            MB_ICONWARNING | MB_OK
+        );
+    }
+}
+
+static void RefreshAutoStartPathIfNeeded()
+{
+    // get current value from Run
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0,
+        KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS)
+        return;
+    
+    wchar_t buf[MAX_PATH]{};
+    DWORD size = sizeof(buf);
+    DWORD type = 0;
+
+    const LSTATUS st = RegQueryValueExW(
+        hKey, kRunValueName, nullptr, &type,
+        reinterpret_cast<BYTE*>(buf), &size);
+    RegCloseKey(hKey);
+
+    if (st != ERROR_SUCCESS || type != REG_SZ)
+        return;
+    
+    // get actual exe path
+    const std::wstring current = GetExecutablePath();
+    if (current.empty())
+        return;
+    
+    // compare actual path and current value
+    if (CompareStringOrdinal(buf, -1, current.c_str(), -1, TRUE) == CSTR_EQUAL)
+        return;
+    
+    // update value only in Run
+    RegSetKeyValueW(
+        HKEY_CURRENT_USER, kRunKeyPath, kRunValueName, REG_SZ,
+        current.c_str(), static_cast<DWORD>((current.size() + 1) * sizeof(wchar_t)));
+}
 
 static bool AddTrayIcon(HWND hWnd, HINSTANCE hInstance)
 {
@@ -37,6 +176,12 @@ static void ShowTrayMenu(HWND hWnd)
     HMENU hMenu = CreatePopupMenu();
     if (!hMenu) return;
 
+    const bool autoStartOn = IsAutoStartEnable();
+
+    AppendMenuW(hMenu,
+        MF_STRING | (autoStartOn ? MF_CHECKED : MF_UNCHECKED),
+        ID_MENU_AUTOSTART, L"Autorun");
+
     AppendMenuW(hMenu, MF_STRING, ID_MENU_EXIT, L"Exit");
 
     POINT pt{};
@@ -51,6 +196,10 @@ static void ShowTrayMenu(HWND hWnd)
 
     if (cmd == ID_MENU_EXIT)
         DestroyWindow(hWnd);
+    else if (cmd == ID_MENU_AUTOSTART) 
+    {
+        ToggleAutoStart();
+    }
 }
 
 static void CenterCursor()
@@ -127,6 +276,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow)
         DestroyWindow(hWnd);
         return 12;
     }
+
+    RefreshAutoStartPathIfNeeded();
 
     // messages cycle
     MSG msg{};
